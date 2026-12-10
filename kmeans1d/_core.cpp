@@ -205,64 +205,202 @@ void cluster(
     }
 
     // ***************************************************
-    // * Set D and T using dynamic programming algorithm
+    // * Compress equal values into weighted runs
     // ***************************************************
+
+    // The sort above makes equal values contiguous. When the input has many
+    // repeated observations (e.g. 48,000 points with only 24 distinct values),
+    // running the O(kn) DP over every copy is wasteful. Clustering the distinct
+    // values with their frequencies as weights solves the same problem: each
+    // run is an atomic weighted point, a cluster is a contiguous range of
+    // runs, and its cost is exactly the SSE of all original observations in
+    // those runs. Identical observations have identical distances to every
+    // centroid, so an optimal solution never needs to split a run; the result
+    // is expanded back to the original observations below.
+    vector<size_t> run_count;
+    for (size_t i = 0; i < n; ) {
+        size_t j = i + 1;
+        while (j < n && sorted_array[j] == sorted_array[i]) {
+            ++j;
+        }
+        run_count.push_back(j - i);
+        i = j;
+    }
+    size_t d = run_count.size();
 
     // Algorithm as presented in section 2.2 of (Gronlund et al., 2017).
-
     CostCalculator cost_calculator(sorted_array, n);
-    Matrix<double> D(k, n);
-    Matrix<size_t> T(k, n);
-
-    for (size_t i = 0; i < n; ++i) {
-        D.set(0, i, cost_calculator.calc(0, i));
-        T.set(0, i, 0);
-    }
-
-    for (size_t k_ = 1; k_ < k; ++k_) {
-        auto C = [&D, &k_, &cost_calculator](size_t i, size_t j) -> double {
-            size_t col = i < j - 1 ? i : j - 1;
-            return D.get(k_ - 1, col) + cost_calculator.calc(j, i);
-        };
-        vector<size_t> row_argmins = smawk<double>(n, n, C);
-        for (size_t i = 0; i < row_argmins.size(); ++i) {
-            size_t argmin = row_argmins[i];
-            double min = C(i, argmin);
-            D.set(k_, i, min);
-            T.set(k_, i, argmin);
-        }
-    }
-
-    // ***************************************************
-    // * Extract cluster assignments by backtracking
-    // ***************************************************
-
-    // TODO: This step requires O(kn) memory usage due to saving the entire
-    //       T matrix. However, it can be modified so that the memory usage is O(n).
-    //       D and T would not need to be retained in full (D already doesn't need
-    //       to be fully retained, although it currently is).
-    //       Details are in section 3 of (Grønlund et al., 2017).
 
     vector<size_t> sorted_clusters(n);
 
-    size_t t = n;
-    size_t k_ = k - 1;
-    size_t n_ = n - 1;
-    // The do/while loop was used in place of:
-    //   for (k_ = k - 1; k_ >= 0; --k_)
-    // to avoid wraparound of an unsigned type.
-    do {
-        size_t t_ = t;
-        t = T.get(k_, n_);
-        double centroid = 0.0;
-        for (size_t i = t; i < t_; ++i) {
-            sorted_clusters[i] = k_;
-            centroid += (sorted_array[i] - centroid) / (i - t + 1);
+    if (d < n) {
+        // ***************************************************
+        // * Weighted DP on the distinct values (run compression)
+        // ***************************************************
+
+        // At most d non-empty clusters exist (one per run). Clamping k to d
+        // here reproduces the same compacted output that the uncompressed
+        // path reaches after merging empty/repeated centroids.
+        k = min(k, d);
+
+        // pos_prefix[a] is the sorted-array position where run a starts.
+        // The cost of runs [a, b] is therefore exactly CostCalculator's
+        // cost over the expanded sorted positions [pos_prefix[a],
+        // pos_prefix[b + 1]), so weighted frequencies are handled exactly.
+        vector<size_t> pos_prefix(d + 1);
+        pos_prefix[0] = 0;
+        for (size_t a = 0; a < d; ++a) {
+            pos_prefix[a + 1] = pos_prefix[a] + run_count[a];
         }
-        centroids[k_] = centroid;
-        k_ -= 1;
-        n_ = t - 1;
-    } while (t > 0);
+
+        auto run_cost = [&](size_t a, size_t b) -> double {
+            if (b < a) return 0.0;
+            return cost_calculator.calc(pos_prefix[a], pos_prefix[b + 1] - 1);
+        };
+
+        Matrix<double> D(k, d);
+        Matrix<size_t> T(k, d);
+
+        for (size_t i = 0; i < d; ++i) {
+            D.set(0, i, run_cost(0, i));
+            T.set(0, i, 0);
+        }
+
+        // For the repetitive case this fast path targets (e.g. 48,000
+        // observations with only 24 distinct values), d is tiny, so a direct
+        // O(k d^2) recurrence is negligible and gives the exact optimum with
+        // straightforward leftmost tie-breaking. The SMAWK solver used by the
+        // general path can return a wrong row minimum on matrices with long
+        // runs of equal cost (the many identical copies in the uncompressed
+        // matrix create such plateaus); the compressed atom matrix has no
+        // intra-run positions, but the exhaustive scan removes that class of
+        // risk entirely. For larger d, fall back to the linear-time SMAWK DP.
+        const size_t DIRECT_DP_PRODUCT_BUDGET = 4000000;
+        bool use_direct_dp = (d <= 2048) &&
+                             (k <= DIRECT_DP_PRODUCT_BUDGET / (d * d + 1));
+
+        if (use_direct_dp) {
+            for (size_t k_ = 1; k_ < k; ++k_) {
+                // Prefix atoms [0, i] split into k_ + 1 clusters; both the
+                // endpoint and the last segment start j need at least k_
+                // preceding atoms for the k_ earlier clusters.
+                for (size_t i = k_; i < d; ++i) {
+                    double best = 0.0;
+                    size_t best_j = k_;
+                    for (size_t j = k_; j <= i; ++j) {
+                        double value = D.get(k_ - 1, j - 1) + run_cost(j, i);
+                        // Strict comparison with ascending j keeps the leftmost
+                        // optimal boundary on ties, matching the reference DP.
+                        if (j == k_ || value < best) {
+                            best = value;
+                            best_j = j;
+                        }
+                    }
+                    D.set(k_, i, best);
+                    T.set(k_, i, best_j);
+                }
+            }
+        } else {
+            for (size_t k_ = 1; k_ < k; ++k_) {
+                auto C = [&D, &k_, &run_cost](size_t i, size_t j) -> double {
+                    size_t col = i < j - 1 ? i : j - 1;
+                    return D.get(k_ - 1, col) + run_cost(j, i);
+                };
+                vector<size_t> row_argmins = smawk<double>(d, d, C);
+                for (size_t i = 0; i < row_argmins.size(); ++i) {
+                    size_t argmin = row_argmins[i];
+                    double min = C(i, argmin);
+                    D.set(k_, i, min);
+                    T.set(k_, i, argmin);
+                }
+            }
+        }
+
+        // ***************************************************
+        // * Extract cluster assignments by backtracking
+        // ***************************************************
+
+        // Backtrack at run granularity, but write assignments and accumulate
+        // centroids over the expanded sorted positions with the same
+        // incremental mean as the uncompressed path. For run-aligned
+        // boundaries this gives the same centroids (same summation order) and
+        // labels as the full DP.
+        size_t t = d;
+        size_t k_ = k - 1;
+        size_t n_ = d - 1;
+        // The do/while loop was used in place of:
+        //   for (k_ = k - 1; k_ >= 0; --k_)
+        // to avoid wraparound of an unsigned type.
+        do {
+            size_t t_ = t;
+            t = T.get(k_, n_);
+            size_t start_pos = pos_prefix[t];
+            size_t end_pos = pos_prefix[t_];
+            double centroid = 0.0;
+            for (size_t i = start_pos; i < end_pos; ++i) {
+                sorted_clusters[i] = k_;
+                centroid += (sorted_array[i] - centroid) / (i - start_pos + 1);
+            }
+            centroids[k_] = centroid;
+            k_ -= 1;
+            n_ = t - 1;
+        } while (t > 0);
+    } else {
+        // ***************************************************
+        // * Uncompressed DP (every value is distinct)
+        // ***************************************************
+
+        Matrix<double> D(k, n);
+        Matrix<size_t> T(k, n);
+
+        for (size_t i = 0; i < n; ++i) {
+            D.set(0, i, cost_calculator.calc(0, i));
+            T.set(0, i, 0);
+        }
+
+        for (size_t k_ = 1; k_ < k; ++k_) {
+            auto C = [&D, &k_, &cost_calculator](size_t i, size_t j) -> double {
+                size_t col = i < j - 1 ? i : j - 1;
+                return D.get(k_ - 1, col) + cost_calculator.calc(j, i);
+            };
+            vector<size_t> row_argmins = smawk<double>(n, n, C);
+            for (size_t i = 0; i < row_argmins.size(); ++i) {
+                size_t argmin = row_argmins[i];
+                double min = C(i, argmin);
+                D.set(k_, i, min);
+                T.set(k_, i, argmin);
+            }
+        }
+
+        // ***************************************************
+        // * Extract cluster assignments by backtracking
+        // ***************************************************
+
+        // TODO: This step requires O(kn) memory usage due to saving the entire
+        //       T matrix. However, it can be modified so that the memory usage is O(n).
+        //       D and T would not need to be retained in full (D already doesn't need
+        //       to be fully retained, although it currently is).
+        //       Details are in section 3 of (Grønlund et al., 2017).
+
+        size_t t = n;
+        size_t k_ = k - 1;
+        size_t n_ = n - 1;
+        // The do/while loop was used in place of:
+        //   for (k_ = k - 1; k_ >= 0; --k_)
+        // to avoid wraparound of an unsigned type.
+        do {
+            size_t t_ = t;
+            t = T.get(k_, n_);
+            double centroid = 0.0;
+            for (size_t i = t; i < t_; ++i) {
+                sorted_clusters[i] = k_;
+                centroid += (sorted_array[i] - centroid) / (i - t + 1);
+            }
+            centroids[k_] = centroid;
+            k_ -= 1;
+            n_ = t - 1;
+        } while (t > 0);
+    }
 
     // ***************************************************
     // * Keep the distinct centroids that have points

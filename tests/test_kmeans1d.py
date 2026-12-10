@@ -129,5 +129,164 @@ class TestKmeans1D(unittest.TestCase):
             for interpreter in interpreter_list:
                 interpreter.close()
 
+class TestDuplicateCompression(unittest.TestCase):
+    """Tests for the frequency-compressed path used when observations repeat."""
+
+    @staticmethod
+    def _weighted_reference(values, counts, k):
+        """Independent O(k d^2) weighted 1-D k-means DP (stdlib only).
+
+        ``values`` are the sorted distinct values and ``counts`` their
+        frequencies. Returns (atom_labels, centroids, optimal_wcss).
+        """
+        d = len(values)
+        k = min(k, d)
+        cost = [[0.0] * d for _ in range(d)]
+        mean = [[0.0] * d for _ in range(d)]
+        for i in range(d):
+            total_w = total_s = total_q = 0.0
+            for j in range(i, d):
+                w = counts[j]
+                v = values[j]
+                total_w += w
+                total_s += w * v
+                total_q += w * v * v
+                mu = total_s / total_w
+                cost[i][j] = total_q - total_s * mu
+                mean[i][j] = mu
+
+        inf = float('inf')
+        dp = [[inf] * d for _ in range(k)]
+        back = [[-1] * d for _ in range(k)]
+        for j in range(d):
+            dp[0][j] = cost[0][j]
+        for layer in range(1, k):
+            for j in range(layer, d):
+                best = inf
+                best_t = layer - 1
+                for t in range(layer - 1, j):
+                    candidate = dp[layer - 1][t] + cost[t + 1][j]
+                    if candidate < best:
+                        best = candidate
+                        best_t = t
+                dp[layer][j] = best
+                back[layer][j] = best_t
+
+        atom_labels = [0] * d
+        centroids = []
+        j = d - 1
+        for layer in range(k - 1, -1, -1):
+            t = back[layer][j] if layer > 0 else -1
+            for a in range(t + 1, j + 1):
+                atom_labels[a] = layer
+            centroids.append(mean[t + 1][j])
+            j = t
+        centroids.reverse()
+        return atom_labels, centroids, dp[k - 1][d - 1]
+
+    @staticmethod
+    def _wcss(x, labels, centroids):
+        return sum((xi - centroids[label]) ** 2
+                   for xi, label in zip(x, labels))
+
+    def test_uneven_frequencies_and_order_restoration(self):
+        # Sorted distinct values are [1, 2, 10] with frequencies [3, 1, 1].
+        # The optimal k=2 partition groups the heavy 1s with the single 2
+        # (weighted centroid 1.25) and leaves 10 alone. The input is given
+        # in a shuffled order to check labels/centroids are restored to the
+        # original observations rather than returned in sorted order.
+        x = [10.0, 1.0, 1.0, 2.0, 1.0]
+        clusters, centroids = cluster(x, 2)
+        self.assertEqual(clusters, [1, 0, 0, 0, 0])
+        self.assertEqual(centroids, [1.25, 10.0])
+
+        # A single cluster must be the frequency-weighted mean (2.5, not the
+        # unweighted mean of the two distinct values, which would be 5.0).
+        self.assertEqual(cluster([0.0, 0.0, 0.0, 10.0], 1),
+                         ([0, 0, 0, 0], [2.5]))
+
+    def test_task_shaped_repetitive_workload(self):
+        # The reported workload: 48,000 observations, 24 distinct values,
+        # 12 clusters, with strongly uneven repeat frequencies.
+        rng = random.Random(604)
+        values = [float(v) for v in range(24)]
+        weights = [rng.randint(1, 100) for _ in values]
+        total_weight = sum(weights)
+        counts = [max(1, round(48000 * w / total_weight)) for w in weights]
+        counts[0] += 48000 - sum(counts)
+        self.assertEqual(sum(counts), 48000)
+        self.assertEqual(len(values), 24)
+
+        x = []
+        for value, count in zip(values, counts):
+            x.extend([value] * count)
+        rng.shuffle(x)
+
+        clusters, centroids = cluster(x, 12)
+
+        # Outputs are fully restored to the original input: one label per
+        # observation, valid ids, and identical values always share a label.
+        self.assertEqual(len(clusters), len(x))
+        self.assertEqual(len(centroids), 12)
+        value_to_label = {}
+        for xi, label in zip(x, clusters):
+            self.assertGreaterEqual(label, 0)
+            self.assertLess(label, 12)
+            if xi in value_to_label:
+                self.assertEqual(value_to_label[xi], label)
+            else:
+                value_to_label[xi] = label
+
+        # The result must attain the same optimal WCSS as the independent
+        # frequency-weighted DP over the distinct values.
+        atom_labels, _ref_centroids, ref_cost = self._weighted_reference(
+            values, counts, 12)
+        got_cost = self._wcss(x, clusters, centroids)
+        self.assertAlmostEqual(got_cost, ref_cost,
+                              delta=1e-8 * max(1.0, abs(ref_cost)))
+
+        # Each returned centroid is the mean of the original observations
+        # carrying that label (frequencies included).
+        for label, centroid in enumerate(centroids):
+            members = [xi for xi, lab in zip(x, clusters) if lab == label]
+            self.assertTrue(members)
+            self.assertAlmostEqual(centroid, sum(members) / len(members),
+                                   places=10)
+
+        # The labels must realize the reference's optimal grouping of the
+        # distinct values (mapped back through the shuffled input order).
+        value_to_atom_label = {
+            value: atom_labels[i] for i, value in enumerate(values)}
+        expected = [value_to_atom_label[xi] for xi in x]
+        self.assertEqual(clusters, expected)
+
+    def test_repetitive_cases_match_reference_randomly(self):
+        rng = random.Random(20261209)
+        for trial in range(120):
+            d = rng.randint(1, 10)
+            values = sorted(rng.uniform(-20, 20) for _ in range(d))
+            counts = [rng.randint(1, 40) for _ in range(d)]
+            k = rng.randint(1, d + 2)
+            x = []
+            for value, count in zip(values, counts):
+                x.extend([value] * count)
+            rng.shuffle(x)
+
+            clusters, centroids = cluster(x, k)
+            _atom_labels, _ref_centroids, ref_cost = self._weighted_reference(
+                values, counts, min(k, d))
+            got_cost = self._wcss(x, clusters, centroids)
+            self.assertAlmostEqual(
+                got_cost, ref_cost,
+                delta=1e-7 * max(1.0, abs(ref_cost)),
+                msg=f'trial {trial}: d={d} k={k}')
+
+            # Labels align with the input and every repeated value is grouped.
+            self.assertEqual(len(clusters), len(x))
+            seen = {}
+            for xi, label in zip(x, clusters):
+                self.assertEqual(seen.setdefault(xi, label), label)
+
+
 if __name__ == '__main__':
     unittest.main()

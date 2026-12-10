@@ -1,3 +1,4 @@
+import array as _array
 import ctypes
 import os
 from typing import List, NamedTuple, Sequence
@@ -14,6 +15,46 @@ _DLL = ctypes.cdll.LoadLibrary(kmeans1d._core.__file__)
 version_txt = os.path.join(os.path.dirname(__file__), 'version.txt')
 with open(version_txt, 'r') as f:
     __version__ = f.read().strip()
+
+
+def _as_c_double_array(array: Sequence[float], n: int):
+    """
+    Convert the input sequence to a ctypes array of n native doubles.
+
+    A contiguous one-dimensional buffer of native doubles (e.g. a float64
+    numpy array or ``array.array('d')``) is wrapped without copying when
+    writable, or copied once when read-only. Other inputs (lists, tuples,
+    and other numeric sequences, including integer numpy arrays) are
+    converted in C via ``array.array('d')`` and then shared with the
+    ctypes array, avoiding the per-element ctypes varargs conversion that
+    makes ``(c_double * n)(*array)`` slow for long, repetitive inputs.
+    """
+    c_type = ctypes.c_double * n
+    try:
+        # A Sequence[float] is not statically a buffer, but memoryview accepts
+        # any object implementing the buffer protocol (numpy arrays, array.array,
+        # ...); the TypeError below handles plain lists/tuples.
+        view = memoryview(array)  # type: ignore[arg-type]
+    except TypeError:
+        view = None
+    if (
+        view is not None
+        and view.ndim == 1
+        and view.format == 'd'
+        and view.contiguous
+    ):
+        if view.readonly:
+            return c_type.from_buffer_copy(view)
+        # The ctypes array holds the buffer export, which keeps the source
+        # buffer alive for the duration of the C++ call.
+        return c_type.from_buffer(view)
+    # Build the native double buffer via the stdlib array module and share it
+    # with the ctypes array. ``extend`` iterates the input as numbers (lists,
+    # tuples, numpy arrays, even bytes as byte values); the array constructor's
+    # bytes special-case would instead interpret raw bytes as doubles.
+    buf = _array.array('d')
+    buf.extend(array)
+    return c_type.from_buffer(buf)
 
 
 def cluster(array: Sequence[float], k: int) -> Clustered:
@@ -35,7 +76,7 @@ def cluster(array: Sequence[float], k: int) -> Clustered:
     if k * n > max_size:
         raise ValueError(f'k * len(array) is too large: {k * n}')
 
-    c_array = (ctypes.c_double * n)(*array)
+    c_array = _as_c_double_array(array, n)
     c_n = ctypes.c_size_t(n)
     c_k = ctypes.c_size_t(k)
     c_clusters = (ctypes.c_size_t * n)()
