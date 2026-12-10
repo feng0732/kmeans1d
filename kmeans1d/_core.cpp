@@ -1,6 +1,7 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -186,6 +187,32 @@ void cluster(
     // values of k that fit.
     if (k > n) k = n;
     if (n == 0 || k == 0 || k > SIZE_MAX / n) { *k_inout = 0; return; }
+
+    // ***************************************************
+    // * Fast path for a single cluster
+    // ***************************************************
+
+    // With k == 1, every point is in cluster 0 and the centroid is the mean, so
+    // sorting and the dynamic programming matrices are unnecessary. The mean is
+    // computed with Neumaier's compensated summation, which keeps the error at
+    // O(eps) regardless of the input ordering or offset.
+    if (k == 1) {
+        double sum = 0.0;
+        double compensation = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double x = array[i];
+            double t = sum + x;
+            if (fabs(sum) >= fabs(x))
+                compensation += (sum - t) + x;
+            else
+                compensation += (x - t) + sum;
+            sum = t;
+        }
+        centroids[0] = (sum + compensation) / n;
+        for (size_t i = 0; i < n; ++i) clusters[i] = 0;
+        *k_inout = 1;
+        return;
+    }
 
     // ***************************************************
     // * Sort input array and save info for de-sorting

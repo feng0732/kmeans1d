@@ -16,6 +16,34 @@ with open(version_txt, 'r') as f:
     __version__ = f.read().strip()
 
 
+def _as_c_double_array(array: Sequence[float], n: int):
+    """
+    Convert input to a ctypes array of n doubles.
+
+    A contiguous one-dimensional buffer of native doubles (e.g., a float64
+    numpy array or array.array('d')) is wrapped without copying when writable,
+    or with a single fast memcpy when read-only. Other inputs (e.g., lists)
+    are converted element by element.
+    """
+    c_type = ctypes.c_double * n
+    try:
+        view = memoryview(array)
+    except TypeError:
+        view = None
+    if (
+        view is not None
+        and view.ndim == 1
+        and view.format == 'd'
+        and view.contiguous
+    ):
+        if view.readonly:
+            return c_type.from_buffer_copy(view)
+        # The ctypes array keeps a reference to the underlying buffer, so the
+        # data stays alive for the duration of the C++ call.
+        return c_type.from_buffer(array)
+    return c_type(*array)
+
+
 def cluster(array: Sequence[float], k: int) -> Clustered:
     """
     :param array: A sequence of floats
@@ -35,7 +63,7 @@ def cluster(array: Sequence[float], k: int) -> Clustered:
     if k * n > max_size:
         raise ValueError(f'k * len(array) is too large: {k * n}')
 
-    c_array = (ctypes.c_double * n)(*array)
+    c_array = _as_c_double_array(array, n)
     c_n = ctypes.c_size_t(n)
     c_k = ctypes.c_size_t(k)
     c_clusters = (ctypes.c_size_t * n)()
@@ -43,7 +71,12 @@ def cluster(array: Sequence[float], k: int) -> Clustered:
 
     # c_k is in/out. Afterwards, it's the number of distinct centroids that have points.
     _DLL.cluster(c_array, c_n, ctypes.byref(c_k), c_clusters, c_centroids)
-    clusters = list(c_clusters)
+    if k == 1:
+        # With one cluster, every point is in cluster 0, so converting the
+        # clusters array element by element can be skipped.
+        clusters = [0] * n
+    else:
+        clusters = list(c_clusters)
     centroids = c_centroids[:c_k.value]
 
     output = Clustered(clusters=clusters, centroids=centroids)
